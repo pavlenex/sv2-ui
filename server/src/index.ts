@@ -69,7 +69,9 @@ import {
   getPasswordValidationError,
   hashPassword,
   loadCredential,
+  resolveHostAdminPassword,
   saveCredential,
+  syncHostProvisionedCredential,
   verifyPassword,
   verifyRecoveryKey,
 } from './auth-store.js';
@@ -145,6 +147,27 @@ let telegramMonitorTimer: ReturnType<typeof setInterval> | null = null;
 
 function isJsonObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+let credentialManagedExternally = false;
+
+/**
+ * Rejects in-UI password/recovery changes when the host owns credential rotation
+ * via SV2_UI_ADMIN_PASSWORD_FILE or SV2_UI_ADMIN_PASSWORD, so UI edits cannot
+ * silently drift out of sync and get overwritten on the next restart.
+ */
+function requireMutableCredential(
+  _req: express.Request,
+  res: express.Response,
+  next: express.NextFunction,
+): void {
+  if (credentialManagedExternally) {
+    res.status(403).json({
+      error: 'Admin password is managed by the host environment.',
+    });
+    return;
+  }
+  next();
 }
 
 app.use(express.json());
@@ -317,6 +340,7 @@ app.get('/api/auth/state', async (req, res) => {
       passwordSet: credential !== null,
       authenticated: sessions.isValid(getSessionToken(req)),
       recoveryKeySet: credential?.recoveryKey !== undefined,
+      credentialManagedExternally,
       // Only sent until a password exists. An unreadable state file reads as
       // false instead of failing the request.
       needsSetup: credential
@@ -337,7 +361,7 @@ app.get('/api/auth/state', async (req, res) => {
  * Only permitted while no password exists; afterwards it always 409s so it
  * cannot be used to take over a configured instance.
  */
-app.post('/api/auth/setup-password', async (req, res) => {
+app.post('/api/auth/setup-password', requireMutableCredential, async (req, res) => {
   try {
     const existing = await loadCredential(CREDENTIAL_FILE);
     if (existing) {
@@ -419,7 +443,7 @@ app.post('/api/auth/logout', (req, res) => {
  * the same-origin guard and rate-limited. The mining configuration is
  * preserved; only the credential file is rewritten.
  */
-app.post('/api/auth/recover', async (req, res) => {
+app.post('/api/auth/recover', requireMutableCredential, async (req, res) => {
   if (isRateLimited(recoverAttempts)) {
     res.setHeader('Retry-After', String(Math.ceil(RATE_WINDOW_MS / 1000)));
     return res.status(429).json({ error: 'Too many attempts. Try again later.' });
@@ -468,7 +492,7 @@ app.post('/api/auth/recover', async (req, res) => {
  * Requires the current password: a recovery key resets the password without
  * a session, so a session alone must not be enough to obtain one.
  */
-app.post('/api/auth/recovery-key/regenerate', async (req, res) => {
+app.post('/api/auth/recovery-key/regenerate', requireMutableCredential, async (req, res) => {
   try {
     const credential = await loadCredential(CREDENTIAL_FILE);
     if (!credential) {
@@ -500,7 +524,7 @@ app.post('/api/auth/recovery-key/regenerate', async (req, res) => {
  * Requires the current password and a new password that meets the minimum
  * length requirement. The recovery key is preserved.
  */
-app.post('/api/auth/change-password', async (req, res) => {
+app.post('/api/auth/change-password', requireMutableCredential, async (req, res) => {
   try {
     const { currentPassword, newPassword } = req.body as {
       currentPassword?: string;
@@ -1262,9 +1286,13 @@ app.post('/api/reset', async (_req, res) => {
     // Stop containers first
     await stopStack();
     // Reset is the explicit recovery action, including for unreadable setup.
+    // A host-provisioned credential is owned by the host and only rewritten on
+    // startup, so deleting it here would lock the operator out until restart.
     await Promise.all([
       fs.rm(STATE_FILE, { recursive: true, force: true }),
-      fs.rm(CREDENTIAL_FILE, { recursive: true, force: true }),
+      ...(credentialManagedExternally
+        ? []
+        : [fs.rm(CREDENTIAL_FILE, { recursive: true, force: true })]),
       fs.rm(path.join(CONFIG_DIR, 'translator.toml'), { recursive: true, force: true }),
       fs.rm(path.join(CONFIG_DIR, 'jdc.toml'), { recursive: true, force: true }),
       // The bot token and paired chat belong to whoever set this up. Left
@@ -1272,8 +1300,10 @@ app.post('/api/reset', async (_req, res) => {
       telegramService.disconnect(),
     ]);
 
-    // The credential is gone, so every existing session is now unbacked.
-    sessions.destroyAll();
+    if (!credentialManagedExternally) {
+      // The credential is gone, so every existing session is now unbacked.
+      sessions.destroyAll();
+    }
 
     res.json({ success: true });
   } catch (error) {
@@ -1770,48 +1800,80 @@ async function pollTelegramNotifications(): Promise<void> {
   }
 }
 
-app.listen(PORT, () => {
-  const dockerConnection = getDockerConnectionInfo();
-
-  console.log(`sv2-ui server running on http://localhost:${PORT}`);
-  console.log(`Config directory: ${CONFIG_DIR}`);
-  console.log(`Docker: ${dockerConnection.endpoint} (${dockerConnection.source})`);
-
-  if (process.env.NODE_ENV === 'production') {
-    console.log('');
-    console.log('┌─────────────────────────────────────────────────────┐');
-    console.log('│                                                     │');
-    console.log('│   ⛏️  SV2 UI is ready!                               │');
-    console.log('│                                                     │');
-    console.log(`│   Open in browser: http://localhost:${PORT}             │`);
-    console.log('│                                                     │');
-    console.log('└─────────────────────────────────────────────────────┘');
-    console.log('');
+async function startServer(): Promise<void> {
+  // Provision/sync any host-supplied admin password before opening the HTTP
+  // socket so there is never an unclaimed first-visit window.
+  try {
+    const hostPassword = await resolveHostAdminPassword(process.env);
+    if (hostPassword !== null) {
+      credentialManagedExternally = true;
+      const { updated } = await syncHostProvisionedCredential(CREDENTIAL_FILE, hostPassword);
+      // Clear the plaintext env var after hashing so it is not retained in process.env.
+      delete process.env.SV2_UI_ADMIN_PASSWORD;
+      console.log(
+        updated
+          ? 'Admin credential provisioned from host environment.'
+          : 'Admin credential verified against host environment.',
+      );
+    }
+  } catch (error) {
+    if (error instanceof CredentialError) {
+      console.error(`Admin credential error: ${error.message}`);
+      process.exit(1);
+    }
+    throw error;
   }
 
-  // Tighten the config directory on every boot. On an upgraded install whose
-  // stack is already running and drift-free, the auto-start reconciler returns
-  // before reaching any other ensureConfigDir call site, leaving an old
-  // permissive directory in place until the next mining restart.
-  void ensureConfigDir(CONFIG_DIR).catch((error) => {
-    console.warn('Could not restrict config directory permissions:', error);
-  });
+  const httpServer = app.listen(PORT, () => {
+    const addr = httpServer.address();
+    const listenPort = typeof addr === 'object' && addr ? addr.port : PORT;
+    const dockerConnection = getDockerConnectionInfo();
 
-  // Keep configured mining services running across app/system restarts.
-  void autoStart.reconcile();
-  setInterval(() => {
+    console.log(`sv2-ui server running on http://localhost:${listenPort}`);
+    console.log(`Config directory: ${CONFIG_DIR}`);
+    console.log(`Docker: ${dockerConnection.endpoint} (${dockerConnection.source})`);
+
+    if (process.env.NODE_ENV === 'production') {
+      console.log('');
+      console.log('┌─────────────────────────────────────────────────────┐');
+      console.log('│                                                     │');
+      console.log('│   ⛏️  SV2 UI is ready!                               │');
+      console.log('│                                                     │');
+      console.log(`│   Open in browser: http://localhost:${listenPort}             │`);
+      console.log('│                                                     │');
+      console.log('└─────────────────────────────────────────────────────┘');
+      console.log('');
+    }
+
+    // Tighten the config directory on every boot. On an upgraded install whose
+    // stack is already running and drift-free, the auto-start reconciler returns
+    // before reaching any other ensureConfigDir call site, leaving an old
+    // permissive directory in place until the next mining restart.
+    void ensureConfigDir(CONFIG_DIR).catch((error) => {
+      console.warn('Could not restrict config directory permissions:', error);
+    });
+
+    // Keep configured mining services running across app/system restarts.
     void autoStart.reconcile();
-  }, AUTO_START_RETRY_INTERVAL_MS);
-  setInterval(() => {
-    void recoverTranslator();
-  }, TRANSLATOR_RECOVERY_INTERVAL_MS);
+    setInterval(() => {
+      void autoStart.reconcile();
+    }, AUTO_START_RETRY_INTERVAL_MS);
+    setInterval(() => {
+      void recoverTranslator();
+    }, TRANSLATOR_RECOVERY_INTERVAL_MS);
 
-  // Telegram notifications run in the local backend, so they keep working
-  // while the browser UI is closed.
-  void pollTelegramNotifications();
-  telegramMonitorTimer = setInterval(() => {
+    // Telegram notifications run in the local backend, so they keep working
+    // while the browser UI is closed.
     void pollTelegramNotifications();
-  }, TELEGRAM_POLL_INTERVAL_MS);
+    telegramMonitorTimer = setInterval(() => {
+      void pollTelegramNotifications();
+    }, TELEGRAM_POLL_INTERVAL_MS);
+  });
+}
+
+void startServer().catch((error) => {
+  console.error('Failed to start sv2-ui server:', error);
+  process.exit(1);
 });
 
 // Graceful shutdown: stop mining containers when sv2-ui exits
